@@ -872,6 +872,14 @@ const CONFIG = {
 };
 const LOCAL_STATE_KEY = 'overunder-state-v1';
 
+/** JSONBin: debounce bursts, retry failures, never drop updates (replaces old S.saving skip). */
+const REMOTE_SAVE_DEBOUNCE_MS = 100;
+const REMOTE_FETCH_TIMEOUT_MS = 28000;
+const REMOTE_SAVE_MAX_ATTEMPTS = 5;
+let remoteSaveTimer = null;
+let remoteSaveRunning = false;
+let remoteSaveDirty = false;
+
 const PLAYERS = [
   {name:'Aidan',   bg:'#E6F1FB', fg:'#185FA5'},
   {name:'Chris',   bg:'#E1F5EE', fg:'#0F6E56'},
@@ -884,7 +892,7 @@ const PLAYERS = [
 const S = {
   pins: {}, buf: '', pinMode: null, confirmBuf: '',
   current: null, settleId: null, settleChoice: null,
-  allFilter: null, saving: false, nextId: 1,
+  allFilter: null, nextId: 1,
   pendingWager: null, showAllBets: false, remoteReady: false, remoteLoadPromise: null, lastUpdated: 0,
   bets: []
 };
@@ -932,18 +940,75 @@ function saveLocal(){
 function persistState(){
   S.lastUpdated=Date.now();
   saveLocal();
-  saveRemote();
+  scheduleRemoteSave();
+}
+async function fetchWithTimeout(url, options){
+  const ac=new AbortController();
+  const t=setTimeout(()=>ac.abort(),REMOTE_FETCH_TIMEOUT_MS);
+  try{
+    return await fetch(url,{...options,signal:ac.signal});
+  }finally{
+    clearTimeout(t);
+  }
 }
 async function loadRemote(){
   if(!hasRemote())return;
   try{
-    const r=await fetch(`https://api.jsonbin.io/v3/b/${CONFIG.jsonBinId}/latest`,{headers:hdrs()});
-    if(!r.ok)throw new Error();
+    const r=await fetchWithTimeout(`https://api.jsonbin.io/v3/b/${CONFIG.jsonBinId}/latest`,{headers:hdrs()});
+    if(!r.ok)throw new Error('read '+r.status);
     const d=await r.json();
     if(applyState(d.record||d)) saveLocal();
-  }catch(e){ console.error(e); }
+  }catch(e){ console.error('JSONBin load failed',e); }
 }
-async function saveRemote(){ if(!hasRemote()||S.saving)return; S.saving=true; try{ await fetch(`https://api.jsonbin.io/v3/b/${CONFIG.jsonBinId}`,{method:'PUT',headers:hdrs(),body:JSON.stringify(exportState())}); }catch(e){ console.error(e); }finally{ S.saving=false; } }
+function cancelRemoteSaveDebounce(){
+  if(remoteSaveTimer){ clearTimeout(remoteSaveTimer); remoteSaveTimer=null; }
+}
+function scheduleRemoteSave(){
+  if(!hasRemote())return;
+  remoteSaveDirty=true;
+  if(remoteSaveTimer)return;
+  remoteSaveTimer=setTimeout(()=>{
+    remoteSaveTimer=null;
+    void flushRemoteSave();
+  },REMOTE_SAVE_DEBOUNCE_MS);
+}
+async function flushRemoteSave(){
+  if(!hasRemote())return;
+  cancelRemoteSaveDebounce();
+  if(remoteSaveRunning){
+    remoteSaveDirty=true;
+    return;
+  }
+  remoteSaveRunning=true;
+  try{
+    while(remoteSaveDirty){
+      remoteSaveDirty=false;
+      const body=JSON.stringify(exportState());
+      let ok=false;
+      let lastErr=null;
+      for(let attempt=0;attempt<REMOTE_SAVE_MAX_ATTEMPTS&&!ok;attempt++){
+        try{
+          const r=await fetchWithTimeout(`https://api.jsonbin.io/v3/b/${CONFIG.jsonBinId}`,{
+            method:'PUT',
+            headers:hdrs(),
+            body,
+          });
+          if(r.ok){ ok=true; break; }
+          lastErr=new Error('HTTP '+r.status);
+        }catch(e){
+          lastErr=e;
+        }
+        if(!ok&&attempt<REMOTE_SAVE_MAX_ATTEMPTS-1){
+          await new Promise(res=>setTimeout(res,400*Math.pow(2,attempt)));
+        }
+      }
+      if(!ok) console.error('JSONBin save failed after retries',lastErr);
+    }
+  }finally{
+    remoteSaveRunning=false;
+    if(remoteSaveDirty) void flushRemoteSave();
+  }
+}
 function ensureRemoteLoaded(){
   if(S.remoteReady || !hasRemote()) return Promise.resolve();
   if(!S.remoteLoadPromise){
@@ -1414,6 +1479,10 @@ async function init(){
   show('s-players');
   document.getElementById('s-main').style.display='none';
   ensureRemoteLoaded();
+  document.addEventListener('visibilitychange',()=>{
+    if(document.visibilityState==='hidden') void flushRemoteSave();
+  });
+  window.addEventListener('pagehide',()=>{ void flushRemoteSave(); });
 }
 init();
 </script>
